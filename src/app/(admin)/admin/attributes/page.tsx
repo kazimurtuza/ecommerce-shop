@@ -1,12 +1,8 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
-import {
-  getAttributes,
-  saveAttributes,
-  Attribute,
-  AttributeValue,
-} from "@/lib/db";
+import { Attribute, AttributeValue } from "@/lib/db";
+import { normalizeAttributeList } from "@/lib/attribute-api";
 
 const ATTRIBUTE_TYPES = [
   { value: "select", label: "Select (Dropdown)" },
@@ -18,7 +14,10 @@ type AttrType = "select" | "color" | "text";
 
 export default function AttributesPage() {
   const [attributes, setAttributes] = useState<Attribute[]>([]);
-  const [expandedAttr, setExpandedAttr] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [apiError, setApiError] = useState("");
+  const [expandedAttr, setExpandedAttr] = useState<string | number | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // --- New Attribute Form ---
@@ -27,21 +26,34 @@ export default function AttributesPage() {
 
   // --- New Value Form (per attribute) ---
   const [newValueInputs, setNewValueInputs] = useState<
-    Record<number, { value: string; color_hex: string }>
+    Record<string, { value: string; color_hex: string }>
   >({});
 
   // --- Inline Edit Attribute ---
-  const [editingAttrId, setEditingAttrId] = useState<number | null>(null);
+  const [editingAttrId, setEditingAttrId] = useState<string | number | null>(null);
   const [editAttrName, setEditAttrName] = useState("");
   const editAttrRef = useRef<HTMLInputElement>(null);
 
   // --- Inline Edit Value ---
-  const [editingValueId, setEditingValueId] = useState<number | null>(null);
+  const [editingValueId, setEditingValueId] = useState<string | number | null>(null);
   const [editValueText, setEditValueText] = useState("");
   const [editValueHex, setEditValueHex] = useState("");
 
+  const loadAttributes = async () => {
+    const response = await fetch("/api/attributes", { cache: "no-store" });
+    if (!response.ok) throw new Error(await response.text() || `Could not load attributes (${response.status})`);
+    setAttributes(normalizeAttributeList(await response.json()));
+  };
+
   useEffect(() => {
-    setAttributes(getAttributes());
+    fetch("/api/attributes", { cache: "no-store" })
+      .then(async response => {
+        if (!response.ok) throw new Error(await response.text() || `Could not load attributes (${response.status})`);
+        return response.json();
+      })
+      .then(payload => setAttributes(normalizeAttributeList(payload)))
+      .catch(error => setApiError(error instanceof Error ? error.message : "Could not load attributes."))
+      .finally(() => setLoading(false));
   }, []);
 
   const showSuccess = (msg: string) => {
@@ -54,39 +66,32 @@ export default function AttributesPage() {
   const toSlug = (s: string) =>
     s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
 
-  const handleCreateAttribute = (e: React.FormEvent) => {
+  const handleCreateAttribute = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newAttr.name.trim();
     if (!name) { setNewAttrError("Name is required."); return; }
     if (attributes.some((a) => a.name.toLowerCase() === name.toLowerCase())) {
       setNewAttrError("An attribute with this name already exists."); return;
     }
-    const now = new Date().toISOString().slice(0, 10);
-    const newId = Math.max(0, ...attributes.map((a) => a.id)) + 1;
-    const created: Attribute = {
-      id: newId,
-      name,
-      slug: toSlug(name),
-      type: newAttr.type,
-      values: [],
-      created_at: now,
-      updated_at: now,
-    };
-    const updated = [...attributes, created];
-    setAttributes(updated);
-    saveAttributes(updated);
-    setNewAttr({ name: "", type: "select" });
-    setNewAttrError("");
-    setExpandedAttr(newId);
-    showSuccess(`Attribute "${name}" created.`);
-  };
-
-  const handleDeleteAttribute = (id: number, name: string) => {
-    if (!confirm(`Delete attribute "${name}" and all its values?`)) return;
-    const updated = attributes.filter((a) => a.id !== id);
-    setAttributes(updated);
-    saveAttributes(updated);
-    showSuccess(`Attribute "${name}" deleted.`);
+    setSaving(true);
+    setApiError("");
+    try {
+      const response = await fetch("/api/attributes", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, slug: toSlug(name), type: newAttr.type }),
+      });
+      if (!response.ok) throw new Error(await response.text() || `Could not create attribute (${response.status})`);
+      await loadAttributes();
+      setNewAttr({ name: "", type: "select" });
+      setNewAttrError("");
+      showSuccess(`Attribute "${name}" created.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not create attribute.";
+      setApiError(message);
+      setNewAttrError(message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const startEditAttr = (attr: Attribute) => {
@@ -95,101 +100,91 @@ export default function AttributesPage() {
     setTimeout(() => editAttrRef.current?.focus(), 50);
   };
 
-  const saveEditAttr = (id: number) => {
+  const saveEditAttr = async (id: string | number) => {
     const name = editAttrName.trim();
     if (!name) { setEditingAttrId(null); return; }
-    const now = new Date().toISOString().slice(0, 10);
-    const updated = attributes.map((a) =>
-      a.id === id ? { ...a, name, slug: toSlug(name), updated_at: now } : a
-    );
-    setAttributes(updated);
-    saveAttributes(updated);
-    setEditingAttrId(null);
-    showSuccess(`Attribute renamed to "${name}".`);
+    setSaving(true);
+    setApiError("");
+    try {
+      const response = await fetch(`/api/attributes/${encodeURIComponent(id)}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, slug: toSlug(name) }),
+      });
+      if (!response.ok) throw new Error(await response.text() || `Could not update attribute (${response.status})`);
+      await loadAttributes();
+      setEditingAttrId(null);
+      showSuccess(`Attribute renamed to "${name}".`);
+    } catch (error) {
+      setApiError(error instanceof Error ? error.message : "Could not update attribute.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   // ── Value helpers ──────────────────────────────────────────────────────────
 
-  const handleAddValue = (attrId: number) => {
+  const handleAddValue = async (attrId: string | number) => {
     const input = newValueInputs[attrId];
     if (!input?.value?.trim()) return;
 
     const attr = attributes.find((a) => a.id === attrId);
     if (!attr) return;
+    const colorHex = attr.type === "color" ? input.color_hex || "#6d28d9" : undefined;
 
-    const now = new Date().toISOString().slice(0, 10);
-    const maxId = Math.max(
-      0,
-      ...attributes.flatMap((a) => a.values.map((v) => v.id))
-    );
-
-    const newVal: AttributeValue = {
-      id: maxId + 1,
-      attribute_id: attrId,
-      value: input.value.trim(),
-      slug: toSlug(input.value.trim()),
-      color_hex: input.color_hex || undefined,
-      created_at: now,
-    };
-
-    const updated = attributes.map((a) =>
-      a.id === attrId
-        ? { ...a, values: [...a.values, newVal], updated_at: now }
-        : a
-    );
-    setAttributes(updated);
-    saveAttributes(updated);
-    setNewValueInputs((prev) => ({
-      ...prev,
-      [attrId]: { value: "", color_hex: "" },
-    }));
-    showSuccess(`Value "${newVal.value}" added.`);
-  };
-
-  const handleDeleteValue = (attrId: number, valueId: number, valName: string) => {
-    if (!confirm(`Delete value "${valName}"?`)) return;
-    const now = new Date().toISOString().slice(0, 10);
-    const updated = attributes.map((a) =>
-      a.id === attrId
-        ? {
-          ...a,
-          values: a.values.filter((v) => v.id !== valueId),
-          updated_at: now,
-        }
-        : a
-    );
-    setAttributes(updated);
-    saveAttributes(updated);
-    showSuccess(`Value "${valName}" deleted.`);
+    setSaving(true);
+    setApiError("");
+    try {
+      const value = input.value.trim();
+      const response = await fetch("/api/attribute-values", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          attributeId: attrId,
+          value,
+          slug: toSlug(value),
+          metadata: colorHex ? { colorHex } : undefined,
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text() || `Could not create value (${response.status})`);
+      await loadAttributes();
+      setNewValueInputs(previous => ({ ...previous, [attrId]: { value: "", color_hex: "" } }));
+      showSuccess(`Value "${value}" added.`);
+    } catch (error) {
+      setApiError(error instanceof Error ? error.message : "Could not create attribute value.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const startEditValue = (v: AttributeValue) => {
     setEditingValueId(v.id);
     setEditValueText(v.value);
-    setEditValueHex(v.color_hex || "");
+    setEditValueHex(v.color_hex || "#6d28d9");
   };
 
-  const saveEditValue = (attrId: number, valueId: number) => {
+  const saveEditValue = async (attrId: string | number, valueId: string | number) => {
     const text = editValueText.trim();
     if (!text) { setEditingValueId(null); return; }
-    const now = new Date().toISOString().slice(0, 10);
-    const updated = attributes.map((a) =>
-      a.id === attrId
-        ? {
-          ...a,
-          updated_at: now,
-          values: a.values.map((v) =>
-            v.id === valueId
-              ? { ...v, value: text, slug: toSlug(text), color_hex: editValueHex || undefined }
-              : v
-          ),
-        }
-        : a
-    );
-    setAttributes(updated);
-    saveAttributes(updated);
-    setEditingValueId(null);
-    showSuccess(`Value updated to "${text}".`);
+    setSaving(true);
+    setApiError("");
+    try {
+      const response = await fetch(`/api/attribute-values/${encodeURIComponent(valueId)}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          attributeId: attrId,
+          value: text,
+          slug: toSlug(text),
+          metadata: editValueHex ? { colorHex: editValueHex } : undefined,
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text() || `Could not update value (${response.status})`);
+      await loadAttributes();
+      setEditingValueId(null);
+      showSuccess(`Value updated to "${text}".`);
+    } catch (error) {
+      setApiError(error instanceof Error ? error.message : "Could not update attribute value.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const typeIcon = (type: AttrType) => {
@@ -225,7 +220,9 @@ export default function AttributesPage() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
         {/* ── Left: Attributes List ─────────────────────────────────────────── */}
         <div className="lg:col-span-2 space-y-4">
-          {attributes.length === 0 && (
+          {apiError && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300">{apiError}</div>}
+          {loading && <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400 dark:border-slate-800 dark:bg-slate-900">Loading attributes…</div>}
+          {!loading && attributes.length === 0 && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-12 text-center text-slate-400 dark:text-slate-500">
               <p className="text-4xl mb-3">🏷️</p>
               <p className="font-bold">No attributes yet. Create one →</p>
@@ -299,15 +296,6 @@ export default function AttributesPage() {
                         <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
                       </svg>
                     </button>
-                    <button
-                      onClick={() => handleDeleteAttribute(attr.id, attr.name)}
-                      title="Delete attribute"
-                      className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
-                    >
-                      <svg className="w-3.5 h-3.5 stroke-[2.2]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                      </svg>
-                    </button>
                   </div>
                 </div>
 
@@ -343,7 +331,8 @@ export default function AttributesPage() {
                                 className="text-xs font-bold bg-transparent border-none outline-none w-24 text-slate-800 dark:text-white"
                               />
                               <button
-                                onClick={() => saveEditValue(attr.id, v.id)}
+                                disabled={saving}
+                                onClick={() => void saveEditValue(attr.id, v.id)}
                                 className="text-emerald-500 hover:text-emerald-600 cursor-pointer"
                               >
                                 <svg className="w-4 h-4 stroke-[2.5]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -378,15 +367,6 @@ export default function AttributesPage() {
                               >
                                 <svg className="w-3 h-3 stroke-[2.5]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                   <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                                </svg>
-                              </button>
-                              <button
-                                onClick={() => handleDeleteValue(attr.id, v.id, v.value)}
-                                className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 transition-all cursor-pointer"
-                                title="Delete"
-                              >
-                                <svg className="w-3 h-3 stroke-[2.5]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
                                 </svg>
                               </button>
                             </div>
@@ -429,7 +409,8 @@ export default function AttributesPage() {
                         className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500 transition-all"
                       />
                       <button
-                        onClick={() => handleAddValue(attr.id)}
+                        disabled={saving}
+                        onClick={() => void handleAddValue(attr.id)}
                         className="inline-flex items-center gap-1.5 px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-violet-600/25 transition-colors cursor-pointer shrink-0"
                       >
                         <svg className="w-3.5 h-3.5 stroke-[2.5]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -515,6 +496,7 @@ export default function AttributesPage() {
 
             <button
               type="submit"
+              disabled={saving}
               className="w-full rounded-xl bg-violet-600 py-3 text-xs font-bold text-white shadow-md shadow-violet-600/25 hover:bg-violet-700 transition-colors cursor-pointer flex items-center justify-center gap-2"
             >
               <svg className="w-4 h-4 stroke-[2.5]" fill="none" stroke="currentColor" viewBox="0 0 24 24">

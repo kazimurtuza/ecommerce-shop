@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { getProducts, saveProducts, Product, ProductVariant } from "@/lib/db";
+import { getProducts, saveProducts, Product, ProductVariant, ProductImageGroup } from "@/lib/db";
 import ImageCropperModal from "@/components/admin/ImageCropperModal";
 import ColorCombobox from "@/components/admin/ColorCombobox";
 import SizeCombobox from "@/components/admin/SizeCombobox";
@@ -68,10 +68,13 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
   });
 
   const [variants, setVariants] = useState<ProductVariant[]>([]);
+  const [imageGroups, setImageGroups] = useState<ProductImageGroup[]>([]);
+  const [showImageGroups, setShowImageGroups] = useState(true);
+  const groupFileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   // Image Cropper State
   const [cropperOpen, setCropperOpen] = useState(false);
-  const [cropTarget, setCropTarget] = useState<{ type: "variant"; id: string } | { type: "primary" } | null>(null);
+  const [cropTarget, setCropTarget] = useState<{ type: "variant"; id: string } | { type: "primary" } | { type: "image-group"; groupId: string; imageId: string } | null>(null);
   const [imageToCrop, setImageToCrop] = useState<string | null>(null);
 
   const handleVariantFileChange = (vId: string, file: File) => {
@@ -124,6 +127,10 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
       handleUpdateVariant(cropTarget.id, "image", croppedDataUrl);
     } else if (cropTarget.type === "primary") {
       setFormData((prev) => ({ ...prev, image: croppedDataUrl }));
+    } else {
+      setImageGroups(groups => groups.map(group => group.id === cropTarget.groupId
+        ? { ...group, images: group.images.map(image => image.id === cropTarget.imageId ? { ...image, storage_path: croppedDataUrl } : image) }
+        : group));
     }
   };
 
@@ -148,6 +155,7 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
         if (product.variants && Array.isArray(product.variants)) {
           setVariants(product.variants);
         }
+        setImageGroups(product.image_groups || []);
       }
     }
   }, [unwrappedParams]);
@@ -211,6 +219,22 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
     );
   };
 
+  const handleAddGroupImages = async (groupId: string, files: FileList | null) => {
+    if (!files?.length) return;
+    const prepared = await Promise.all(Array.from(files).filter(file => file.type.startsWith("image/")).map(file => new Promise<ProductImageGroup["images"][number]>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ id: crypto.randomUUID(), storage_path: String(reader.result || ""), original_filename: file.name, is_primary: false, sort_order: 0, processing_status: "pending" });
+      reader.onerror = () => resolve({ id: crypto.randomUUID(), storage_path: "", original_filename: file.name, is_primary: false, sort_order: 0, processing_status: "failed" });
+      reader.readAsDataURL(file);
+    })));
+    setImageGroups(groups => groups.map(group => {
+      if (group.id !== groupId) return group;
+      const images = [...group.images, ...prepared.filter(image => image.storage_path)].map((image, index) => ({ ...image, sort_order: index }));
+      if (images.length && !images.some(image => image.is_primary)) images[0].is_primary = true;
+      return { ...group, images };
+    }));
+  };
+
   const totalVariantStock = variants.reduce(
     (sum, v) => sum + (Number(v.stock) || 0),
     0
@@ -247,7 +271,11 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
           image: formData.image,
           description: formData.description,
           status: formData.status,
-          variants: variants.length > 0 ? variants : undefined,
+          image_groups: imageGroups,
+          variants: variants.length > 0 ? variants.map(variant => {
+            const group = imageGroups.find(item => item.id === variant.image_group_id);
+            return group ? { ...variant, image: group.images.find(image => image.is_primary)?.storage_path || "" } : variant;
+          }) : undefined,
         };
       }
       return p;
@@ -267,7 +295,7 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
   }
 
   return (
-    <div className="space-y-8 font-sans max-w-5xl mx-auto transition-colors duration-200 pb-12">
+    <div className="space-y-8 font-sans w-full transition-colors duration-200 pb-12">
       {/* Header & Back */}
       <div className="space-y-2">
         <Link
@@ -477,6 +505,42 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
               <span>Add Variant</span>
             </button>
           </div>
+
+          {imageGroups.length > 0 && (
+            <section className="rounded-2xl border border-violet-200 bg-violet-50/40 p-5 dark:border-violet-900/60 dark:bg-violet-950/10">
+              <button type="button" aria-expanded={showImageGroups} onClick={() => setShowImageGroups(open => !open)} className="flex w-full items-center justify-between gap-4 text-left">
+                <span>
+                  <span className="block text-xs font-black uppercase tracking-wider text-slate-800 dark:text-slate-100">Variant Image Groups</span>
+                  <span className="mt-1 block text-[11px] text-slate-500 dark:text-slate-400">{showImageGroups ? "ইমেজ গ্রুপের সেটিংস ও ছবিগুলো লুকাতে ক্লিক করুন" : `${imageGroups.length}টি image group · বিস্তারিত দেখতে ক্লিক করুন`}</span>
+                </span>
+                <svg className={`h-5 w-5 shrink-0 text-violet-600 transition-transform ${showImageGroups ? "rotate-180" : ""}`} fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="m6 9 6 6 6-6" /></svg>
+              </button>
+              {showImageGroups && <div className="mt-4 grid gap-3 md:grid-cols-2">
+                {imageGroups.map(group => <div key={group.id} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+                  <div className="flex items-start justify-between gap-3">
+                    <div><p className="text-xs font-bold text-slate-800 dark:text-slate-100">{group.name}</p><p className="mt-1 font-mono text-[10px] text-slate-400">{group.group_key}</p></div>
+                    <label className="flex shrink-0 items-center gap-1.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"><input type="radio" name="edit-default-image-group" checked={group.is_default} onChange={() => setImageGroups(groups => groups.map(item => ({ ...item, is_default: item.id === group.id })))} className="accent-violet-600" /> ডিফল্ট গ্রুপ</label>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {group.images.map(image => <div key={image.id} className="group/image relative">
+                      <img src={image.storage_path} alt={image.original_filename} className={`h-32 w-32 rounded-xl border object-cover ${image.is_primary ? "border-violet-500 ring-2 ring-violet-300" : "border-slate-200 dark:border-slate-700"}`} />
+                      <button type="button" title="ছবি এডিট / ক্রপ" onClick={() => { setImageToCrop(image.storage_path); setCropTarget({ type: "image-group", groupId: group.id, imageId: image.id }); setCropperOpen(true); }} className="absolute inset-x-1 top-1 rounded-md bg-slate-950/75 px-1 py-1 text-[10px] font-bold text-white opacity-0 transition-opacity group-hover/image:opacity-100 focus:opacity-100">✂ এডিট</button>
+                      <label title="প্রাইমারি ছবি" className="absolute -bottom-1 -left-1 rounded-full bg-white p-1 shadow dark:bg-slate-800"><input type="radio" name={`edit-primary-${group.id}`} checked={image.is_primary} onChange={() => setImageGroups(groups => groups.map(item => item.id === group.id ? { ...item, images: item.images.map(candidate => ({ ...candidate, is_primary: candidate.id === image.id })) } : item))} className="accent-violet-600" /></label>
+                      <button type="button" aria-label="ছবি সরান" onClick={() => setImageGroups(groups => groups.map(item => {
+                        if (item.id !== group.id) return item;
+                        const images = item.images.filter(candidate => candidate.id !== image.id).map((candidate, index) => ({ ...candidate, sort_order: index }));
+                        if (images.length && !images.some(candidate => candidate.is_primary)) images[0].is_primary = true;
+                        return { ...item, images };
+                      }))} className="absolute -right-1 -top-1 rounded-full bg-rose-500 px-1.5 text-xs text-white">×</button>
+                    </div>)}
+                    <button type="button" onClick={() => groupFileInputRefs.current[group.id]?.click()} className="flex h-32 w-32 flex-col items-center justify-center rounded-xl border-2 border-dashed border-violet-300 text-sm font-bold text-violet-700 hover:bg-violet-50 dark:border-violet-800 dark:text-violet-300">＋<span>ছবি যোগ</span></button>
+                    <input ref={element => { groupFileInputRefs.current[group.id] = element; }} type="file" accept="image/*" multiple className="hidden" onChange={event => { void handleAddGroupImages(group.id, event.target.files); event.target.value = ""; }} />
+                  </div>
+                  <p className="mt-2 truncate text-[10px] text-slate-400">{group.images.length ? `${group.images.length}টি ছবি · প্রাইমারি চিহ্নিত করুন` : "এই গ্রুপে ছবি যোগ করুন"}</p>
+                </div>)}
+              </div>}
+            </section>
+          )}
 
           {variants.length === 0 ? (
             <div className="border border-dashed border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center bg-slate-50/50 dark:bg-slate-950/30">
@@ -957,7 +1021,9 @@ export default function EditProductPage({ params }: { params: Promise<{ id: stri
         title={
           cropTarget?.type === "primary"
             ? "Crop Primary Product Image (Size-Wise)"
-            : "Crop Variant Image (Size-Wise)"
+            : cropTarget?.type === "image-group"
+              ? "Crop Variant Group Image"
+              : "Crop Variant Image (Size-Wise)"
         }
       />
     </div>

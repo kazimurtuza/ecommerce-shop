@@ -3,45 +3,62 @@
 import React, { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { getProducts, saveProducts, Product, ProductVariant, getAttributes, getUnits, Attribute, Unit, ProductAttribute, VariantAttributeValue } from "@/lib/db";
+import { ProductVariant, ProductImageGroup, getUnits, Attribute, AttributeId, Unit } from "@/lib/db";
+import { normalizeAttributeList } from "@/lib/attribute-api";
 import ImageCropperModal from "@/components/admin/ImageCropperModal";
 import ColorCombobox, { INITIAL_COLORS } from "@/components/admin/ColorCombobox";
 import SizeCombobox, { INITIAL_SIZES } from "@/components/admin/SizeCombobox";
 import RichTextEditor from "@/components/admin/RichTextEditor";
 
-const CATEGORIES = [
-  "Women",
-  "Men",
-  "Kids",
-  "Teens",
-  "Family Matching",
-  "Mickey & Friends",
-  "Outwear",
-  "Accessories"
-];
+interface CategoryNode {
+  id: string;
+  parentId: string | null;
+  name: string;
+  slug?: string;
+  status?: number;
+  sortOrder?: number;
+}
 
-const SUBCATEGORIES = [
-  "Kurti Tunic And Tops",
-  "3pc Salwar Kameez",
-  "2pc Salwar Kameez",
-  "Palazzo",
-  "T-Shirt",
-  "Pajamas",
-  "Comfy Trouser",
-  "Hoodie",
-  "Sweatshirt",
-  "Cargo Pants",
-  "Shrug",
-  "Co-ords",
-  "Tops",
-  "Kurti",
-  "Denim Pants",
-  "Panjabi",
-  "Polo Shirt",
-  "Baby Onesies",
-  "Frocks & Dresses",
-  "Matching Outfits"
-];
+interface BrandOption {
+  id: string;
+  name: string;
+}
+
+function readCategoryList(payload: unknown): CategoryNode[] {
+  if (Array.isArray(payload)) return payload as CategoryNode[];
+  if (!payload || typeof payload !== "object") return [];
+  const record = payload as Record<string, unknown>;
+  for (const key of ["data", "categories", "items", "results"]) {
+    const value = record[key];
+    if (Array.isArray(value)) return value as CategoryNode[];
+    if (value && typeof value === "object") {
+      const nested = readCategoryList(value);
+      if (nested.length) return nested;
+    }
+  }
+  return [];
+}
+
+function readBrandList(payload: unknown): BrandOption[] {
+  if (Array.isArray(payload)) {
+    return payload.flatMap(item => {
+      if (!item || typeof item !== "object") return [];
+      const brand = item as Record<string, unknown>;
+      const id = brand.id ?? brand._id;
+      const name = brand.name ?? brand.title;
+      return id == null || name == null ? [] : [{ id: String(id), name: String(name) }];
+    });
+  }
+  if (!payload || typeof payload !== "object") return [];
+  const record = payload as Record<string, unknown>;
+  for (const key of ["brands", "data", "items", "results"]) {
+    if (record[key] !== undefined) {
+      const result = readBrandList(record[key]);
+      if (result.length) return result;
+    }
+  }
+  return [];
+}
 
 const COMMON_SIZES = ["XS", "S", "M", "L", "XL", "2XL", "3XL", "0-3M", "3-6M", "12-18M", "2T", "3T", "Free Size"];
 
@@ -63,8 +80,8 @@ export default function NewProductPage() {
   const [formData, setFormData] = useState({
     name: "",
     slug: "",
-    category: "Women",
-    subCategory: "Kurti Tunic And Tops",
+    category: "",
+    subCategory: "",
     brand: "",
     price: "",
     stockPrice: "",
@@ -73,6 +90,18 @@ export default function NewProductPage() {
     description: "",
     status: "Published" as "Published" | "Draft",
   });
+  const [categoryNodes, setCategoryNodes] = useState<CategoryNode[]>([]);
+  const [childCategoryNodes, setChildCategoryNodes] = useState<Record<string, CategoryNode[] | null>>({});
+  const [categoryPath, setCategoryPath] = useState<string[]>([]);
+  const [collapsedCategoryIds, setCollapsedCategoryIds] = useState<string[]>([]);
+  const [categoryLoadError, setCategoryLoadError] = useState("");
+  const [categoryDropOpen, setCategoryDropOpen] = useState<number | null>(null);
+  const [categorySearch, setCategorySearch] = useState("");
+  const [brandOptions, setBrandOptions] = useState<BrandOption[]>([]);
+  const [selectedBrandId, setSelectedBrandId] = useState("");
+  const [brandDropOpen, setBrandDropOpen] = useState(false);
+  const [brandSearch, setBrandSearch] = useState("");
+  const [brandLoadError, setBrandLoadError] = useState("");
 
   // Multi-tags state
   const [tags, setTags] = useState<string[]>([]);
@@ -108,20 +137,26 @@ export default function NewProductPage() {
   };
 
   const [variants, setVariants] = useState<ProductVariant[]>([]);
+  const [imageGroupAttributeIds, setImageGroupAttributeIds] = useState<AttributeId[]>([]);
+  const [imageGroups, setImageGroups] = useState<ProductImageGroup[]>([]);
+  const [showImageGroups, setShowImageGroups] = useState(false);
+  const groupFileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  // Keep the original files alongside their preview metadata for multipart upload.
+  const imageFilesRef = useRef<Record<string, File>>({});
 
   // --- Attribute & Unit System ---
   const [allAttributes, setAllAttributes] = useState<Attribute[]>([]);
-  const [allUnits, setAllUnits] = useState<Unit[]>([]);
-  const [selectedAttributeIds, setSelectedAttributeIds] = useState<number[]>([]);
+  const [allUnits] = useState<Unit[]>(() => getUnits());
+  const [selectedAttributeIds, setSelectedAttributeIds] = useState<AttributeId[]>([]);
 
   const variantsRef = useRef<ProductVariant[]>([]);
   useEffect(() => { variantsRef.current = variants; }, [variants]);
 
   // Variant attribute values: variantId -> { attributeId -> valueId }
   const [variantAttrValues, setVariantAttrValues] = useState<
-    Record<string, Record<number, number>>
+    Record<string, Record<string, AttributeId>>
   >({});
-  const variantAttrValuesRef = useRef<Record<string, Record<number, number>>>({});
+  const variantAttrValuesRef = useRef<Record<string, Record<string, AttributeId>>>({});
   useEffect(() => { variantAttrValuesRef.current = variantAttrValues; }, [variantAttrValues]);
 
   // Variant unit assignments: variantId -> { unit_id, unit_quantity }
@@ -133,17 +168,76 @@ export default function NewProductPage() {
 
   // Load attributes and units on mount
   useEffect(() => {
-    setAllAttributes(getAttributes());
-    setAllUnits(getUnits());
+    fetch("/api/categories", { cache: "no-store" })
+      .then(async response => {
+        if (!response.ok) throw new Error("Could not load categories");
+        return response.json();
+      })
+      .then(payload => {
+        const categories = readCategoryList(payload).filter(category => category.id && category.name);
+        setCategoryNodes(categories);
+        if (!categories.length) setCategoryLoadError("No categories are available.");
+      })
+      .catch(() => setCategoryLoadError("Could not load categories. Please try again."));
+    fetch("/api/attributes", { cache: "no-store" })
+      .then(async response => {
+        if (!response.ok) throw new Error("Could not load attributes");
+        return response.json();
+      })
+      .then(payload => setAllAttributes(normalizeAttributeList(payload)))
+      .catch(error => console.error("Unable to load product attributes", error));
+    fetch("/api/brands?status=all&page=1&limit=100", { cache: "no-store" })
+      .then(async response => {
+        if (!response.ok) throw new Error("Could not load brands");
+        return response.json();
+      })
+      .then(payload => setBrandOptions(readBrandList(payload)))
+      .catch(() => setBrandLoadError("Could not load brands. Please try again."));
   }, []);
 
-  const handleToggleAttributeId = (attrId: number) => {
+  const categoryOptionsAt = (level: number) => {
+    if (level === 0) return [...categoryNodes].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    const parentId = categoryPath[level - 1];
+    return [...(childCategoryNodes[parentId] || [])].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  };
+
+  const handleCategoryLevelChange = (level: number, id: string) => {
+    const nextPath = id ? [...categoryPath.slice(0, level), id] : categoryPath.slice(0, level);
+    setCategoryPath(nextPath);
+    if (id) setCollapsedCategoryIds(previous => previous.filter(categoryId => categoryId !== id));
+    const selectedNodes = nextPath.map(selectedId =>
+      categoryNodes.find(category => category.id === selectedId)
+      || Object.values(childCategoryNodes).flatMap(categories => categories || []).find(category => category.id === selectedId)
+    ).filter((category): category is CategoryNode => Boolean(category));
+    const leaf = selectedNodes[selectedNodes.length - 1];
+    setFormData(previous => ({
+      ...previous,
+      category: leaf?.name || "",
+      subCategory: selectedNodes[1]?.name || "",
+    }));
+
+    if (id && childCategoryNodes[id] === undefined) {
+      setChildCategoryNodes(previous => ({ ...previous, [id]: null }));
+      fetch(`/api/categories?parentId=${encodeURIComponent(id)}`, { cache: "no-store" })
+        .then(async response => {
+          if (!response.ok) throw new Error("Could not load child categories");
+          return response.json();
+        })
+        .then(payload => setChildCategoryNodes(previous => ({ ...previous, [id]: readCategoryList(payload) })))
+        .catch(() => {
+          setChildCategoryNodes(previous => ({ ...previous, [id]: [] }));
+          setCategoryLoadError("Could not load child categories.");
+        });
+    }
+  };
+
+  const handleToggleAttributeId = (attrId: AttributeId) => {
     setSelectedAttributeIds((prev) =>
       prev.includes(attrId) ? prev.filter((id) => id !== attrId) : [...prev, attrId]
     );
   };
 
-  const handleVariantAttrValueChange = (variantId: string, attrId: number, valueId: number) => {
+  const handleVariantAttrValueChange = (variantId: string, attrId: AttributeId, valueId: AttributeId) => {
     setVariantAttrValues((prev) => ({
       ...prev,
       [variantId]: { ...(prev[variantId] || {}), [attrId]: valueId },
@@ -158,13 +252,38 @@ export default function NewProductPage() {
   };
 
   // --- Bulk Generator (Attribute Combinator) State ---
-  const [dynBulkSelections, setDynBulkSelections] = useState<Record<number, number[]>>({});
+  const [dynBulkSelections, setDynBulkSelections] = useState<Record<string, AttributeId[]>>({});
   const [showVariantsList, setShowVariantsList] = useState(true);
   // Dropdown open/search state for Step 1 & Step 2
   const [attrDropOpen, setAttrDropOpen] = useState(false);
   const [attrSearch, setAttrSearch] = useState("");
-  const [valueDropOpen, setValueDropOpen] = useState<Record<number, boolean>>({});
-  const [valueSearch, setValueSearch] = useState<Record<number, string>>({});
+  const [valueDropOpen, setValueDropOpen] = useState<Record<string, boolean>>({});
+  const [valueSearch, setValueSearch] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    const closeDropdownsOnOutsideClick = (event: PointerEvent) => {
+      const target = event.target;
+      const dropdown = target instanceof Element
+        ? target.closest<HTMLElement>("[data-bulk-dropdown]")
+        : null;
+      const activeDropdown = dropdown?.dataset.bulkDropdown;
+
+      setAttrDropOpen(previous => activeDropdown === "attributes" ? previous : false);
+      setCategoryDropOpen(previous => activeDropdown === `category-${previous}` ? previous : null);
+      setBrandDropOpen(previous => activeDropdown === "brand" ? previous : false);
+      setValueDropOpen(previous => {
+        const activeAttrId = activeDropdown?.startsWith("value-")
+          ? activeDropdown.slice("value-".length)
+          : null;
+        return Object.fromEntries(
+          Object.entries(previous).filter(([attrId]) => attrId === activeAttrId)
+        );
+      });
+    };
+
+    document.addEventListener("pointerdown", closeDropdownsOnOutsideClick);
+    return () => document.removeEventListener("pointerdown", closeDropdownsOnOutsideClick);
+  }, []);
 
   // --- Dynamic Attribute Combinator Generator ---
   const handleGenerateDynamicCombinations = () => {
@@ -180,8 +299,8 @@ export default function NewProductPage() {
     if (attrEntries.length === 0) return;
 
     // Cartesian product of value-ID arrays
-    const cartesian = (arrays: number[][]): number[][] =>
-      arrays.reduce<number[][]>(
+    const cartesian = (arrays: AttributeId[][]): AttributeId[][] =>
+      arrays.reduce<AttributeId[][]>(
         (acc, arr) => acc.flatMap(combo => arr.map(val => [...combo, val])),
         [[]]
       );
@@ -190,12 +309,12 @@ export default function NewProductPage() {
 
     const baseSlug = formData.slug ? formData.slug.toUpperCase().slice(0, 6) : "SKU";
     const resultVariants: ProductVariant[] = [];
-    const newAttrValueMap: Record<string, Record<number, number>> = {};
+    const newAttrValueMap: Record<string, Record<string, AttributeId>> = {};
     const newVariantUnits: Record<string, { unit_id: number; unit_quantity: number }> = {};
     const usedExistingIds = new Set<string>();
 
     combinations.forEach((combo, comboIdx) => {
-      const comboAttrMap: Record<number, number> = {};
+      const comboAttrMap: Record<string, AttributeId> = {};
       attrEntries.forEach((e, i) => {
         comboAttrMap[e.attrId] = combo[i];
       });
@@ -274,23 +393,87 @@ export default function NewProductPage() {
     setVariants(resultVariants);
     setVariantAttrValues(newAttrValueMap);
     setVariantUnits(newVariantUnits);
+    const groupAttrIds = imageGroupAttributeIds.length > 0
+      ? imageGroupAttributeIds.filter(id => attrEntries.some(entry => entry.attrId === id))
+      : attrEntries.map(entry => entry.attrId);
+    setImageGroupAttributeIds(groupAttrIds);
+    const groupEntries = attrEntries.filter(entry => groupAttrIds.includes(entry.attrId));
+    const groupCombos = groupEntries.length > 0
+      ? cartesian(groupEntries.map(entry => entry.valueIds))
+      : [];
+    setImageGroups(previous => {
+      const next = groupCombos.map((combo, comboIndex) => {
+        const key = combo.join(":");
+        const existing = previous.find(group => group.group_key === key);
+        const name = groupEntries.map((entry, index) => {
+          const value = entry.attr.values.find(item => item.id === combo[index])?.value ?? "?";
+          return `${entry.attr.name}: ${value}`;
+        }).join(" / ");
+        return existing || {
+          id: crypto.randomUUID(), product_id: 0, name, group_key: key,
+          attribute_ids: groupEntries.map(entry => entry.attrId),
+          is_default: previous.length === 0 && comboIndex === 0, images: [],
+        };
+      });
+      if (next.length && !next.some(group => group.is_default)) next[0].is_default = true;
+      return next;
+    });
     setShowVariantsList(true);
+  };
+
+  const handleImageGroupAttributesChange = (attrId: AttributeId) => {
+    const nextIds = imageGroupAttributeIds.includes(attrId)
+      ? imageGroupAttributeIds.filter(id => id !== attrId)
+      : selectedAttributeIds.filter(id => imageGroupAttributeIds.includes(id) || id === attrId);
+    setImageGroupAttributeIds(nextIds);
+    const entries = nextIds.map(id => ({
+      attrId: id,
+      attr: allAttributes.find(attribute => attribute.id === id)!,
+      valueIds: dynBulkSelections[id] || [],
+    })).filter(entry => entry.attr && entry.valueIds.length > 0);
+    const cartesian = (arrays: AttributeId[][]): AttributeId[][] => arrays.reduce<AttributeId[][]>(
+      (acc, values) => acc.flatMap(combo => values.map(value => [...combo, value])), [[]]
+    );
+    const combos = entries.length ? cartesian(entries.map(entry => entry.valueIds)) : [];
+    setImageGroups(previous => {
+      const next = combos.map((combo, comboIndex) => {
+        const key = combo.join(":");
+        const existing = previous.find(group => group.group_key === key);
+        return existing || {
+          id: crypto.randomUUID(), product_id: 0,
+          name: entries.map((entry, index) => `${entry.attr.name}: ${entry.attr.values.find(value => value.id === combo[index])?.value ?? "?"}`).join(" / "),
+          group_key: key, attribute_ids: entries.map(entry => entry.attrId),
+          is_default: previous.length === 0 && comboIndex === 0, images: [],
+        };
+      });
+      if (next.length && !next.some(group => group.is_default)) next[0].is_default = true;
+      return next;
+    });
+  };
+
+  const handleAddGroupImages = async (groupId: string, files: FileList | null) => {
+    if (!files?.length) return;
+    const prepared = await Promise.all(Array.from(files).filter(file => file.type.startsWith("image/")).map(async file => {
+      const id = crypto.randomUUID();
+      imageFilesRef.current[id] = file;
+      return {
+      id, storage_path: await compressImageFile(file), original_filename: file.name,
+      is_primary: false, sort_order: 0, processing_status: "pending",
+    }; }));
+    setImageGroups(previous => previous.map(group => {
+      if (group.id !== groupId) return group;
+      const images = [...group.images, ...prepared].map((image, index) => ({ ...image, sort_order: index }));
+      if (images.length && !images.some(image => image.is_primary)) images[0].is_primary = true;
+      return { ...group, images };
+    }));
   };
 
   // Image Cropper State
   const [cropperOpen, setCropperOpen] = useState(false);
   const [cropTarget, setCropTarget] = useState<
-    { type: "variant"; id: string } | { type: "gallery"; index: number } | null
+    { type: "variant"; id: string } | { type: "image-group"; groupId: string; imageId: string } | null
   >(null);
   const [imageToCrop, setImageToCrop] = useState<string | null>(null);
-
-  // Multi-image gallery state
-  const [productImages, setProductImages] = useState<string[]>([]);
-  const [defaultImageIndex, setDefaultImageIndex] = useState<number>(0);
-  const [isDraggingGallery, setIsDraggingGallery] = useState(false);
-  const [urlModalOpen, setUrlModalOpen] = useState(false);
-  const [urlInputVal, setUrlInputVal] = useState("");
-  const galleryInputRef = useRef<HTMLInputElement>(null);
 
   // Compress image helper using offscreen canvas to avoid localStorage quota crash
   const compressImageFile = (file: File): Promise<string> => {
@@ -343,60 +526,6 @@ export default function NewProductPage() {
     }
   };
 
-  // Add multiple images to gallery
-  const handleAddGalleryImages = async (files: FileList | File[]) => {
-    const fileArray = Array.from(files).filter(f => f.type.startsWith("image/"));
-    if (fileArray.length === 0) return;
-    const newUrls: string[] = [];
-    for (const file of fileArray) {
-      const dataUrl = await compressImageFile(file);
-      if (dataUrl) newUrls.push(dataUrl);
-    }
-    if (newUrls.length > 0) {
-      setProductImages((prev) => [...prev, ...newUrls]);
-    }
-  };
-
-  // Add image by URL to gallery
-  const handleAddGalleryUrl = () => {
-    setUrlInputVal("");
-    setUrlModalOpen(true);
-  };
-
-  const handleConfirmAddUrl = () => {
-    if (urlInputVal && urlInputVal.trim()) {
-      setProductImages((prev) => [...prev, urlInputVal.trim()]);
-      setUrlInputVal("");
-      setUrlModalOpen(false);
-    }
-  };
-
-  // Remove an image from gallery
-  const handleRemoveGalleryImage = (index: number) => {
-    setProductImages((prev) => {
-      const next = prev.filter((_, i) => i !== index);
-      // adjust default index
-      if (defaultImageIndex >= next.length) {
-        setDefaultImageIndex(Math.max(0, next.length - 1));
-      } else if (index < defaultImageIndex) {
-        setDefaultImageIndex((d) => d - 1);
-      }
-      return next;
-    });
-  };
-
-  // Set default/primary image
-  const handleSetDefaultImage = (index: number) => {
-    setDefaultImageIndex(index);
-  };
-
-  // Open cropper for gallery image
-  const handleCropGalleryImage = (index: number) => {
-    setImageToCrop(productImages[index]);
-    setCropTarget({ type: "gallery", index });
-    setCropperOpen(true);
-  };
-
   const handleSetVariantImageUrl = (vId: string) => {
     const url = window.prompt("Paste image URL for this variant (e.g. https://images.unsplash.com/...):");
     if (url && url.trim()) {
@@ -409,7 +538,7 @@ export default function NewProductPage() {
 
   const handleOpenCropperForExisting = (
     imageUrl: string,
-    target: { type: "variant"; id: string } | { type: "gallery"; index: number }
+    target: { type: "variant"; id: string }
   ) => {
     setImageToCrop(imageUrl);
     setCropTarget(target);
@@ -421,10 +550,10 @@ export default function NewProductPage() {
 
     if (cropTarget.type === "variant") {
       handleUpdateVariant(cropTarget.id, "image", croppedDataUrl);
-    } else if (cropTarget.type === "gallery") {
-      setProductImages((prev) =>
-        prev.map((img, i) => (i === cropTarget.index ? croppedDataUrl : img))
-      );
+    } else if (cropTarget.type === "image-group") {
+      setImageGroups(groups => groups.map(group => group.id === cropTarget.groupId
+        ? { ...group, images: group.images.map(image => image.id === cropTarget.imageId ? { ...image, storage_path: croppedDataUrl } : image) }
+        : group));
     }
   };
 
@@ -433,7 +562,9 @@ export default function NewProductPage() {
   ) => {
     const { name, value } = e.target;
     setFormData((prev) => {
-      const updated = { ...prev, [name]: value };
+      const updated = name === "category"
+        ? { ...prev, category: value, subCategory: "" }
+        : { ...prev, [name]: value };
 
       // Auto-sync selling price to variants when main price changes
       if (name === "price") {
@@ -530,15 +661,36 @@ export default function NewProductPage() {
     (sum, v) => sum + (Number(v.stock) || 0),
     0
   );
+  const categoryDropdownLevels: CategoryNode[][] = [];
+  for (let level = 0; level <= categoryPath.length; level += 1) {
+    const options = categoryOptionsAt(level);
+    if (level > categoryPath.length - 1 && categoryPath.length > 0 && options.length === 0) break;
+    categoryDropdownLevels.push(options);
+    if (categoryPath[level] && collapsedCategoryIds.includes(categoryPath[level])) break;
+    if (level >= categoryPath.length || !categoryPath[level]) break;
+  }
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const currentProducts = getProducts();
-    const newId =
-      currentProducts.length > 0
-        ? Math.max(...currentProducts.map((p) => p.id)) + 1
-        : 1;
-
+    if (!categoryPath.length) {
+      alert("Please select a category.");
+      return;
+    }
+    if (variants.length > 0) {
+      const missingVariant = variants.find(variant => {
+        const key = imageGroupAttributeIds.map(attrId => variantAttrValues[variant.id]?.[attrId]).filter(Boolean).join(":");
+        const group = imageGroups.find(item => item.group_key === key);
+        return !group || !group.images.length || !group.images.some(image => image.is_primary);
+      });
+      if (missingVariant) {
+        alert("සෑම ভ্যারিয়েন্টের image group-এ অন্তত একটি ছবি দিয়ে primary ছবি বেছে নিন।");
+        return;
+      }
+      if (imageGroups.length && !imageGroups.some(group => group.is_default)) {
+        alert("একটি default image group বেছে নিন।");
+        return;
+      }
+    }
     const priceVal = parseFloat(formData.price.replace("$", ""));
     const priceFormatted = isNaN(priceVal) ? "$0.00" : `$${priceVal.toFixed(2)}`;
 
@@ -550,58 +702,73 @@ export default function NewProductPage() {
     const finalStock =
       variants.length > 0 ? totalVariantStock : parseInt(formData.stock) || 0;
 
-    // Determine primary image from gallery
-    const primaryImage =
-      productImages.length > 0
-        ? productImages[defaultImageIndex] || productImages[0]
-        : "https://images.unsplash.com/photo-1523381210434-271e8be1f52b?w=450&h=560&fit=crop&q=80";
-
-    const productAttrs: ProductAttribute[] = selectedAttributeIds.map((attrId, idx) => ({
-      id: idx + 1,
-      product_id: newId,
-      attribute_id: attrId,
-      sort_order: idx,
-    }));
-
-    const newProduct: Product = {
-      id: newId,
+    const uploadFiles = new Map<string, File>();
+    let imageIndex = 0;
+    const dataImageToFile = async (dataUrl: string, filename: string) => {
+      const response = await fetch(dataUrl);
+      const blob = await response.blob();
+      return new File([blob], filename || `product-image-${imageIndex}.jpg`, { type: blob.type || "image/jpeg" });
+    };
+    const apiImageGroups = await Promise.all(imageGroups.map(async (group) => ({
+      name: group.name,
+      groupKey: group.group_key,
+      isDefault: group.is_default,
+      images: await Promise.all(group.images.map(async (image) => {
+        const uploadKey = `image_${imageIndex++}`;
+        const file = imageFilesRef.current[image.id] || await dataImageToFile(image.storage_path, image.original_filename);
+        uploadFiles.set(uploadKey, file);
+        return { uploadKey, isPrimary: image.is_primary, sortOrder: image.sort_order };
+      })),
+    })));
+    const apiVariants = variants.map((variant) => {
+      const group = imageGroups.find(item => item.id === variant.image_group_id) || imageGroups.find(item =>
+        item.group_key === imageGroupAttributeIds.map(attrId => variantAttrValues[variant.id]?.[attrId]).filter(Boolean).join(":"));
+      return {
+        sku: variant.sku,
+        price: variant.price || formData.price || "0.00",
+        stockPrice: variant.stockPrice || formData.stockPrice || undefined,
+        stock: variant.stock,
+        color: variant.color,
+        size: variant.size,
+        imageGroupKey: group?.group_key,
+        attributeValues: variant.attribute_values,
+        unitId: variant.unit_id,
+        unitQuantity: variant.unit_quantity,
+      };
+    });
+    const data = {
       name: formData.name,
-      tag: tags.length > 0 ? tags[0] : formData.category,
-      tags: tags.length > 0 ? tags : undefined,
-      category: formData.category,
+      slug: formData.slug,
+      description: formData.description,
+      categoryId: categoryPath[categoryPath.length - 1],
+      categoryPath,
+      brandId: selectedBrandId || undefined,
+      brand: formData.brand || undefined,
       subCategory: formData.subCategory.trim() || undefined,
-      brand: formData.brand.trim() || undefined,
       price: priceFormatted,
       stockPrice: stockPriceFormatted,
       stock: finalStock,
-      status: formData.status,
-      image: primaryImage,
-      images: productImages.length > 0 ? productImages : undefined,
-      description: formData.description,
-      product_attributes: productAttrs.length > 0 ? productAttrs : undefined,
-      variants: variants.length > 0
-        ? variants.map((v) => {
-            const attrVals: VariantAttributeValue[] = selectedAttributeIds.flatMap((attrId, i) => {
-              const valueId = variantAttrValues[v.id]?.[attrId];
-              if (!valueId) return [];
-              return [{ id: i + 1, variant_id: v.id, attribute_id: attrId, attribute_value_id: valueId }];
-            });
-            const unitData = variantUnits[v.id];
-            return {
-              ...v,
-              price: v.price || formData.price || "0.00",
-              stockPrice: v.stockPrice || formData.stockPrice || "0.00",
-              attribute_values: attrVals.length > 0 ? attrVals : undefined,
-              unit_id: unitData?.unit_id || undefined,
-              unit_quantity: unitData?.unit_quantity || undefined,
-            };
-          })
-        : undefined,
+      tags,
+      status: formData.status === "Published" ? "active" : "draft",
+      imageGroups: apiImageGroups,
+      variants: apiVariants,
     };
+    const body = new FormData();
+    body.append("data", JSON.stringify(data));
+    uploadFiles.forEach((file, uploadKey) => body.append(uploadKey, file));
 
-    saveProducts([...currentProducts, newProduct]);
-    alert(`Product "${formData.name}" successfully created!`);
-    router.push("/admin/products");
+    try {
+      const response = await fetch("/api/products/create", { method: "POST", body });
+      if (!response.ok) {
+        const message = await response.text();
+        throw new Error(message || `Product create failed (${response.status})`);
+      }
+      alert(`Product "${formData.name}" successfully created!`);
+      router.push("/admin/products");
+    } catch (error) {
+      console.error("Product create failed", error);
+      alert(error instanceof Error ? error.message : "Product create failed. Please try again.");
+    }
   };
 
   return (
@@ -671,61 +838,103 @@ export default function NewProductPage() {
             </div>
           </div>
 
-          {/* Category, Subcategory, and Brand */}
+          {/* Recursive category selectors, one level per parent-child relationship */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {/* Category */}
-            <div>
-              <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
-                Category <span className="text-rose-500">*</span>
-              </label>
-              <select
-                name="category"
-                value={formData.category}
-                onChange={handleChange}
-                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 text-xs font-bold text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-transparent transition-all cursor-pointer"
-              >
-                {CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat} className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200">
-                    {cat}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Subcategory */}
-            <div>
-              <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
-                Subcategory
-              </label>
-              <input
-                type="text"
-                name="subCategory"
-                list="subcategories-list"
-                value={formData.subCategory}
-                onChange={handleChange}
-                placeholder="e.g. Kurti Tunic And Tops"
-                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-transparent transition-all"
-              />
-              <datalist id="subcategories-list">
-                {SUBCATEGORIES.map((sub) => (
-                  <option key={sub} value={sub} />
-                ))}
-              </datalist>
-            </div>
+            {categoryDropdownLevels.map((options, level) => (
+              <div key={level} className="relative" data-bulk-dropdown={`category-${level}`}>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                    {level === 0 ? "Category" : `Child category ${level}`} {level === 0 && <span className="text-rose-500">*</span>}
+                  </label>
+                  {categoryPath[level] && (childCategoryNodes[categoryPath[level]]?.length || 0) > 0 && (
+                    <button type="button" onClick={() => {
+                      const categoryId = categoryPath[level];
+                      setCollapsedCategoryIds(previous => previous.includes(categoryId) ? previous.filter(id => id !== categoryId) : [...previous, categoryId]);
+                      setCategoryPath(path => path.slice(0, level + 1));
+                      setCategoryDropOpen(null);
+                    }} className="text-[10px] font-bold text-violet-600 dark:text-violet-400 hover:underline">
+                      {collapsedCategoryIds.includes(categoryPath[level]) ? "Show children" : "Close children"}
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-expanded={categoryDropOpen === level}
+                  onClick={() => { setCategoryDropOpen(current => current === level ? null : level); setCategorySearch(""); }}
+                  className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-600 focus:outline-none focus:ring-2 focus:ring-violet-500 transition-all cursor-pointer select-none"
+                >
+                  <span className={categoryPath[level] ? "truncate" : "text-slate-400 font-normal"}>
+                    {options.find(category => category.id === categoryPath[level])?.name || (level === 0 ? "Select a category..." : "Select a child category...")}
+                  </span>
+                  <svg className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform ${categoryDropOpen === level ? "rotate-180 text-slate-600 dark:text-slate-300" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+                {categoryDropOpen === level && (
+                  <div className="absolute z-30 mt-1 w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden">
+                    <div className="p-2 border-b border-slate-100 dark:border-slate-800">
+                      <input
+                        type="search"
+                        value={categorySearch}
+                        onChange={event => setCategorySearch(event.target.value)}
+                        placeholder="Search category..."
+                        autoFocus
+                        className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500"
+                      />
+                    </div>
+                    <div className="max-h-52 overflow-y-auto">
+                      {categoryPath[level] && (
+                        <button type="button" onClick={() => { handleCategoryLevelChange(level, ""); setCategoryDropOpen(null); setCategorySearch(""); }} className="w-full px-3 py-2 text-left text-xs font-semibold text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 border-b border-slate-100 dark:border-slate-800">
+                          Clear selection and close child categories
+                        </button>
+                      )}
+                      {options.filter(category => !categorySearch.trim() || category.name.toLowerCase().includes(categorySearch.toLowerCase())).map(category => (
+                        <button key={category.id} type="button" onClick={() => { handleCategoryLevelChange(level, category.id); setCategoryDropOpen(null); setCategorySearch(""); }} className={`w-full flex items-center justify-between px-3 py-2 text-left text-xs transition-colors ${categoryPath[level] === category.id ? "bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 font-bold" : "text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/40"}`}>
+                          <span className="truncate">{category.name}</span>
+                          {categoryPath[level] === category.id && <span className="text-violet-600 dark:text-violet-400">✓</span>}
+                        </button>
+                      ))}
+                      {options.filter(category => !categorySearch.trim() || category.name.toLowerCase().includes(categorySearch.toLowerCase())).length === 0 && (
+                        <p className="py-4 text-center text-[11px] text-slate-400">No categories found</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+            {categoryLoadError && <p className="text-xs text-rose-500 md:col-span-3">{categoryLoadError}</p>}
 
             {/* Brand */}
-            <div>
+            <div className="relative" data-bulk-dropdown="brand">
               <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
                 Brand
               </label>
-              <input
-                type="text"
-                name="brand"
-                value={formData.brand}
-                onChange={handleChange}
-                placeholder="e.g. Aarong, Yellow, Zara, Own Brand"
-                className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-transparent transition-all"
-              />
+              <button
+                type="button"
+                aria-expanded={brandDropOpen}
+                onClick={() => { setBrandDropOpen(open => !open); setBrandSearch(""); }}
+                className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-600 focus:outline-none focus:ring-2 focus:ring-violet-500 transition-all cursor-pointer select-none"
+              >
+                <span className={formData.brand ? "truncate" : "text-slate-400 font-normal"}>{formData.brand || "Select a brand..."}</span>
+                <svg className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform ${brandDropOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" /></svg>
+              </button>
+              {brandDropOpen && (
+                <div className="absolute z-30 mt-1 w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden">
+                  <div className="p-2 border-b border-slate-100 dark:border-slate-800">
+                    <input type="search" value={brandSearch} onChange={event => setBrandSearch(event.target.value)} placeholder="Search brands..." autoFocus className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500" />
+                  </div>
+                  <div className="max-h-52 overflow-y-auto">
+                    {formData.brand && <button type="button" onClick={() => { setSelectedBrandId(""); setFormData(previous => ({ ...previous, brand: "" })); setBrandDropOpen(false); }} className="w-full px-3 py-2 text-left text-xs font-semibold text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 border-b border-slate-100 dark:border-slate-800">Clear brand</button>}
+                    {brandOptions.filter(brand => !brandSearch.trim() || brand.name.toLowerCase().includes(brandSearch.toLowerCase())).map(brand => (
+                      <button key={brand.id} type="button" onClick={() => { setSelectedBrandId(brand.id); setFormData(previous => ({ ...previous, brand: brand.name })); setBrandDropOpen(false); setBrandSearch(""); }} className={`w-full flex items-center justify-between px-3 py-2 text-left text-xs transition-colors ${selectedBrandId === brand.id ? "bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 font-bold" : "text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/40"}`}>
+                        <span className="truncate">{brand.name}</span>{selectedBrandId === brand.id && <span className="text-violet-600 dark:text-violet-400">✓</span>}
+                      </button>
+                    ))}
+                    {brandOptions.filter(brand => !brandSearch.trim() || brand.name.toLowerCase().includes(brandSearch.toLowerCase())).length === 0 && <p className="py-4 text-center text-[11px] text-slate-400">{brandLoadError || "No brands found"}</p>}
+                  </div>
+                </div>
+              )}
+              {brandLoadError && <p className="mt-1.5 text-[10px] font-semibold text-rose-500">{brandLoadError}</p>}
             </div>
           </div>
 
@@ -918,7 +1127,7 @@ export default function NewProductPage() {
             </div>
 
               {/* Step 1: Select Attributes — multi-select dropdown */}
-              <div className="relative">
+              <div className="relative" data-bulk-dropdown="attributes">
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-[11px] font-black uppercase tracking-wider text-slate-600 dark:text-slate-400">
                     Step 1 — Select Attributes
@@ -1089,7 +1298,7 @@ export default function NewProductPage() {
                       );
                       const typeColor = "text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/80";
                       return (
-                        <div key={attrId} className={`relative ${isOpen ? "z-30" : "z-10"}`}>
+                        <div key={attrId} data-bulk-dropdown={`value-${attrId}`} className={`relative ${isOpen ? "z-30" : "z-10"}`}>
                         <div className="flex items-center gap-2 mb-1.5">
                           <span className="text-[11px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-200">{attr.name}</span>
                           <span className={`text-[9px] font-bold border px-1.5 py-0.5 rounded uppercase tracking-wider ${typeColor}`}>{attr.type}</span>
@@ -1331,6 +1540,54 @@ export default function NewProductPage() {
             </div>
           )}
 
+          {variants.length > 0 && (
+            <section className="rounded-2xl border border-violet-200 bg-violet-50/40 p-5 dark:border-violet-900/60 dark:bg-violet-950/10">
+              <button type="button" aria-expanded={showImageGroups} onClick={() => setShowImageGroups(open => !open)} className="flex w-full items-center justify-between gap-4 text-left">
+                <span>
+                  <span className="block text-xs font-black uppercase tracking-wider text-slate-800 dark:text-slate-100">Variant Image Groups</span>
+                  <span className="mt-1 block text-[11px] text-slate-500 dark:text-slate-400">{showImageGroups ? "ইমেজ গ্রুপের সেটিংস ও ছবিগুলো লুকাতে ক্লিক করুন" : `${imageGroups.length}টি image group · বিস্তারিত দেখতে ক্লিক করুন`}</span>
+                </span>
+                <svg className={`h-5 w-5 shrink-0 text-violet-600 transition-transform ${showImageGroups ? "rotate-180" : ""}`} fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="m6 9 6 6 6-6" /></svg>
+              </button>
+              {showImageGroups && <div className="mt-4 space-y-4">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">কোন অ্যাট্রিবিউটের সমন্বয়ে ছবি ভাগ হবে বেছে নিন। একই সমন্বয়ের সব ভ্যারিয়েন্ট একই ছবির গ্রুপ ব্যবহার করবে।</p>
+              <div className="flex flex-wrap gap-2">
+                {selectedAttributeIds.map(attrId => {
+                  const attr = allAttributes.find(item => item.id === attrId);
+                  if (!attr) return null;
+                  const checked = imageGroupAttributeIds.includes(attrId);
+                  return <label key={attrId} className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                    <input type="checkbox" checked={checked} onChange={() => handleImageGroupAttributesChange(attrId)} className="accent-violet-600" />
+                    {attr.name}
+                  </label>;
+                })}
+                <span className="self-center text-[10px] text-slate-400">গ্রুপ key: নির্বাচিত ভ্যালু ID-গুলো ক্রমানুসারে কোলন দিয়ে যুক্ত হবে</span>
+              </div>
+              {imageGroups.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-slate-300 p-4 text-xs text-slate-500 dark:border-slate-700">ইমেজ গ্রুপ বানাতে অন্তত একটি অ্যাট্রিবিউট বেছে নিন।</p>
+              ) : <div className="grid gap-3 md:grid-cols-2">
+                {imageGroups.map(group => <div key={group.id} className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+                  <div className="flex items-start justify-between gap-3">
+                    <div><p className="text-xs font-bold text-slate-800 dark:text-slate-100">{group.name}</p><p className="mt-1 font-mono text-[10px] text-slate-400">{group.group_key}</p></div>
+                    <label className="flex shrink-0 items-center gap-1.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"><input type="radio" name="default-image-group" checked={group.is_default} onChange={() => setImageGroups(groups => groups.map(item => ({ ...item, is_default: item.id === group.id })))} className="accent-violet-600" /> ডিফল্ট গ্রুপ</label>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {group.images.map(image => <div key={image.id} className="group/image relative">
+                      <img src={image.storage_path} alt={image.original_filename} className={`h-32 w-32 rounded-xl border object-cover ${image.is_primary ? "border-violet-500 ring-2 ring-violet-300" : "border-slate-200 dark:border-slate-700"}`} />
+                      <button type="button" title="ছবি এডিট / ক্রপ" onClick={() => { setImageToCrop(image.storage_path); setCropTarget({ type: "image-group", groupId: group.id, imageId: image.id }); setCropperOpen(true); }} className="absolute inset-x-1 top-1 rounded-md bg-slate-950/75 px-1 py-1 text-[10px] font-bold text-white opacity-0 transition-opacity group-hover/image:opacity-100 focus:opacity-100">✂ এডিট</button>
+                      <label title="প্রাইমারি ছবি" className="absolute -bottom-1 -left-1 rounded-full bg-white p-1 shadow dark:bg-slate-800"><input type="radio" name={`primary-${group.id}`} checked={image.is_primary} onChange={() => setImageGroups(groups => groups.map(item => item.id === group.id ? { ...item, images: item.images.map(candidate => ({ ...candidate, is_primary: candidate.id === image.id })) } : item))} className="accent-violet-600" /></label>
+                      <button type="button" aria-label="ছবি সরান" onClick={() => setImageGroups(groups => groups.map(item => item.id === group.id ? { ...item, images: item.images.filter(candidate => candidate.id !== image.id).map((candidate, index) => ({ ...candidate, sort_order: index, is_primary: candidate.is_primary || (index === 0 && !item.images.some(other => other.id !== image.id && other.is_primary)) })) } : item))} className="absolute -right-1 -top-1 rounded-full bg-rose-500 px-1.5 text-xs text-white">×</button>
+                    </div>)}
+                    <button type="button" onClick={() => groupFileInputRefs.current[group.id]?.click()} className="flex h-32 w-32 flex-col items-center justify-center rounded-xl border-2 border-dashed border-violet-300 text-sm font-bold text-violet-700 hover:bg-violet-50 dark:border-violet-800 dark:text-violet-300">＋<span>ছবি যোগ</span></button>
+                    <input ref={element => { groupFileInputRefs.current[group.id] = element; }} type="file" accept="image/*" multiple className="hidden" onChange={event => { void handleAddGroupImages(group.id, event.target.files); event.target.value = ""; }} />
+                  </div>
+                  <p className="mt-2 truncate text-[10px] text-slate-400">{group.images.length ? `${group.images.length}টি ছবি · প্রাইমারি চিহ্নিত করুন` : "এই গ্রুপে ছবি যোগ করুন"}</p>
+                </div>)}
+              </div>}
+              </div>}
+            </section>
+          )}
+
           {variants.length === 0 ? (
             /* Empty State */
             <div className="border border-dashed border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center bg-slate-50/50 dark:bg-slate-950/30">
@@ -1351,7 +1608,7 @@ export default function NewProductPage() {
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-400 dark:text-slate-500 font-bold uppercase tracking-wider text-[10px]">
-                    <th className="py-3 px-3">Image</th>
+                    <th className="py-3 px-3">Image Group</th>
                     <th className="py-3 px-3">SKU</th>
                     <th className="py-3 px-3">Selling ($)</th>
                     <th className="py-3 px-3">Stock Price ($)</th>
@@ -1376,7 +1633,7 @@ export default function NewProductPage() {
                   {variants.map((v, vIdx) => (
                     <tr key={v.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/20">
                       {/* Variant Image & Crop Option */}
-                      <td className="py-3 px-3 min-w-[150px]">
+                      <td className="hidden">
                         {v.image ? (
                           <div className="flex items-center gap-2.5">
                             {/* Thumbnail with red X remove badge */}
@@ -1516,6 +1773,18 @@ export default function NewProductPage() {
                             </button>
                           </div>
                         )}
+                      </td>
+
+                      <td className="py-3 px-3 min-w-[150px]">
+                        {(() => {
+                          const key = imageGroupAttributeIds.map(attrId => variantAttrValues[v.id]?.[attrId]).filter(Boolean).join(":");
+                          const group = imageGroups.find(item => item.group_key === key);
+                          const primary = group?.images.find(image => image.is_primary);
+                          return group ? <div className="flex items-center gap-2">
+                            {primary ? <img src={primary.storage_path} alt={group.name} className="h-10 w-10 rounded-lg border border-slate-200 object-cover" /> : <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-100 text-slate-400 dark:bg-slate-800">—</span>}
+                            <div className="min-w-0"><p className="max-w-32 truncate text-[10px] font-bold text-slate-700 dark:text-slate-200">{group.name}</p><p className="text-[10px] text-slate-400">{group.images.length}টি ছবি</p></div>
+                          </div> : <span className="text-[10px] text-rose-500">গ্রুপ নির্ধারিত নয়</span>;
+                        })()}
                       </td>
 
                       {/* SKU */}
@@ -1666,190 +1935,11 @@ export default function NewProductPage() {
 
         </div>
 
-        {/* Section 4: Media, Description & Status */}
+        {/* Section 4: Description & Status */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-6 md:p-8 space-y-6">
           <h2 className="text-sm font-black uppercase tracking-wider text-slate-900 dark:text-white border-b border-slate-100 dark:border-slate-800 pb-3">
-            4. Media & Display Details
+          4. Description & Status
           </h2>
-
-          {/* Multi-Image Gallery Upload */}
-          <div>
-            {/* Hidden Single File Input controlled via Ref */}
-            <input
-              ref={galleryInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files && e.target.files.length > 0) {
-                  handleAddGalleryImages(e.target.files);
-                }
-                e.target.value = "";
-              }}
-            />
-
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                  Product Images Gallery
-                  {productImages.length > 0 && (
-                    <span className="ml-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full normal-case tracking-normal border border-slate-200 dark:border-slate-700">
-                      {productImages.length} {productImages.length === 1 ? "image" : "images"}
-                    </span>
-                  )}
-                </label>
-                <p className="text-[10px] text-slate-400 mt-0.5">
-                  Upload multiple photos or drag & drop. Set a default primary image for the catalog using the star badge.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleAddGalleryUrl}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                >
-                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m13.35-.622l1.757-1.757a4.5 4.5 0 00-6.364-6.364l-4.5 4.5a4.5 4.5 0 001.242 7.244" />
-                  </svg>
-                  <span>Add URL</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 rounded-xl text-xs font-semibold hover:bg-slate-800 dark:hover:bg-white transition-colors cursor-pointer shadow-sm"
-                >
-                  <svg className="w-4 h-4 stroke-[2]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
-                  </svg>
-                  <span>Upload Images</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Gallery Grid or Empty Dropzone */}
-            {productImages.length === 0 ? (
-              <div
-                onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setIsDraggingGallery(true); }}
-                onDragEnter={(e) => { e.preventDefault(); e.stopPropagation(); setIsDraggingGallery(true); }}
-                onDragLeave={(e) => { e.preventDefault(); e.stopPropagation(); setIsDraggingGallery(false); }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setIsDraggingGallery(false);
-                  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                    handleAddGalleryImages(e.dataTransfer.files);
-                  }
-                }}
-                onClick={() => galleryInputRef.current?.click()}
-                className={`flex flex-col items-center justify-center gap-3 w-full border-2 border-dashed rounded-2xl p-10 text-center cursor-pointer transition-all group ${
-                  isDraggingGallery
-                    ? "border-violet-500 bg-violet-50/50 dark:bg-violet-950/20 scale-[0.99]"
-                    : "border-slate-300 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/20 hover:border-slate-400 dark:hover:border-slate-600 hover:bg-slate-100/50 dark:hover:bg-slate-800/40"
-                }`}
-              >
-                <div className="w-12 h-12 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center text-slate-600 dark:text-slate-300 group-hover:scale-110 transition-transform">
-                  <svg className="w-6 h-6 stroke-[2]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909M13.5 12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm-10.5 6h19.5a.75.75 0 00.75-.75V5.25a.75.75 0 00-.75-.75H2.25a.75.75 0 00-.75.75v11.25c0 .414.336.75.75.75z" />
-                  </svg>
-                </div>
-                <div>
-                  <p className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                    {isDraggingGallery ? "Drop images here to add" : "Click or drag & drop product images here"}
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-0.5">PNG, JPG, WEBP, GIF — Multiple files supported</p>
-                </div>
-              </div>
-            ) : (
-              <div
-                onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setIsDraggingGallery(true); }}
-                onDragEnter={(e) => { e.preventDefault(); e.stopPropagation(); setIsDraggingGallery(true); }}
-                onDragLeave={(e) => { e.preventDefault(); e.stopPropagation(); setIsDraggingGallery(false); }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setIsDraggingGallery(false);
-                  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                    handleAddGalleryImages(e.dataTransfer.files);
-                  }
-                }}
-                className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 p-2 rounded-2xl border-2 transition-all ${
-                  isDraggingGallery
-                    ? "border-violet-500 bg-violet-50/20 dark:bg-violet-950/20"
-                    : "border-transparent"
-                }`}
-              >
-                {productImages.map((img, index) => (
-                  <div
-                    key={index}
-                    className={`relative group rounded-2xl overflow-hidden border-2 transition-all bg-slate-100 dark:bg-slate-800 ${
-                      defaultImageIndex === index
-                        ? "border-violet-500 dark:border-violet-400 shadow-md shadow-violet-200 dark:shadow-violet-900/40"
-                        : "border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600"
-                    }`}
-                  >
-                    <img
-                      src={img}
-                      alt={`Product image ${index + 1}`}
-                      className="w-full aspect-[3/4] object-cover"
-                      onError={(e) => { (e.target as HTMLImageElement).src = ""; }}
-                    />
-
-                    {/* Default badge / Set default button */}
-                    {defaultImageIndex === index ? (
-                      <div className="absolute top-1.5 left-1.5 bg-violet-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded-md tracking-wide shadow">
-                        ★ DEFAULT
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleSetDefaultImage(index)}
-                        className="absolute top-1.5 left-1.5 opacity-0 group-hover:opacity-100 bg-slate-900/80 hover:bg-violet-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded-md transition-all cursor-pointer shadow"
-                        title="Make this primary default image"
-                      >
-                        ☆ Set Default
-                      </button>
-                    )}
-
-                    {/* Action buttons overlay */}
-                    <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-slate-950/90 via-slate-950/50 to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleCropGalleryImage(index)}
-                        className="flex items-center gap-1 px-2.5 py-1 bg-slate-800/90 hover:bg-slate-700 text-white text-[10px] font-semibold rounded-lg transition-colors cursor-pointer"
-                        title="Crop & adjust image"
-                      >
-                        ✂️ Crop
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveGalleryImage(index)}
-                        className="flex items-center gap-1 px-2.5 py-1 bg-rose-600/90 hover:bg-rose-600 text-white text-[10px] font-semibold rounded-lg transition-colors cursor-pointer"
-                        title="Delete image"
-                      >
-                        🗑 Remove
-                      </button>
-                    </div>
-                  </div>
-                ))}
-
-                {/* Add more images tile */}
-                <button
-                  type="button"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="flex flex-col items-center justify-center gap-2 aspect-[3/4] rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-slate-400 dark:hover:border-slate-500 bg-slate-50/50 dark:bg-slate-800/20 hover:bg-slate-100/50 dark:hover:bg-slate-800/50 cursor-pointer transition-all text-slate-500 dark:text-slate-400 group"
-                  title="Add more images"
-                >
-                  <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center group-hover:scale-110 transition-transform">
-                    <svg className="w-4 h-4 stroke-[2]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-                    </svg>
-                  </div>
-                  <span className="text-[11px] font-semibold">Add More</span>
-                </button>
-              </div>
-            )}
-          </div>
 
           {/* Description */}
           <div>
@@ -1925,83 +2015,10 @@ export default function NewProductPage() {
         imageUrl={imageToCrop}
         initialRatio="3:4"
         onCropComplete={handleCropComplete}
-        title={
-          cropTarget?.type === "gallery"
-            ? "Crop Product Gallery Image"
-            : "Crop Variant Image"
-        }
+        title={cropTarget?.type === "image-group" ? "Crop Image Group Image" : "Crop Variant Image"}
       />
 
-      {/* Gallery Add Image by URL Modal */}
-      {urlModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Add Image by URL</h3>
-              <button
-                type="button"
-                onClick={() => setUrlModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-1"
-              >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Image Web Address (URL)
-              </label>
-              <input
-                type="url"
-                autoFocus
-                placeholder="https://images.unsplash.com/... or any image link"
-                value={urlInputVal}
-                onChange={(e) => setUrlInputVal(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleConfirmAddUrl();
-                  }
-                }}
-                className="w-full px-3.5 py-2.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500"
-              />
-            </div>
-            {urlInputVal.trim() && (
-              <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2 flex items-center justify-center max-h-48">
-                <img
-                  src={urlInputVal.trim()}
-                  alt="Preview"
-                  className="max-h-40 rounded object-contain"
-                  onError={(e) => {
-                    (e.target as HTMLImageElement).style.display = "none";
-                  }}
-                  onLoad={(e) => {
-                    (e.target as HTMLImageElement).style.display = "block";
-                  }}
-                />
-              </div>
-            )}
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setUrlModalOpen(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={!urlInputVal.trim()}
-                onClick={handleConfirmAddUrl}
-                className="px-4 py-2 text-xs font-bold text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors cursor-pointer shadow-sm"
-              >
-                Add Image
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+
     </div>
   );
 }

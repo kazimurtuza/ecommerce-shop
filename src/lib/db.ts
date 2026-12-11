@@ -2,8 +2,10 @@
 
 // ─── Attribute System ───────────────────────────────────────────────────────
 
+export type AttributeId = string | number;
+
 export interface Attribute {
-  id: number;
+  id: AttributeId;
   name: string;
   slug: string;
   type: "select" | "color" | "text";
@@ -13,11 +15,12 @@ export interface Attribute {
 }
 
 export interface AttributeValue {
-  id: number;
-  attribute_id: number;
+  id: AttributeId;
+  attribute_id: AttributeId;
   value: string;
   slug: string;
   color_hex?: string; // for color-type attributes
+  metadata?: { colorHex?: string };
   created_at: string;
 }
 
@@ -33,7 +36,7 @@ export interface Unit {
 export interface ProductAttribute {
   id: number;
   product_id: number;
-  attribute_id: number;
+  attribute_id: AttributeId;
   sort_order: number;
 }
 
@@ -41,8 +44,8 @@ export interface ProductAttribute {
 export interface VariantAttributeValue {
   id: number;
   variant_id: string;
-  attribute_id: number;
-  attribute_value_id: number;
+  attribute_id: AttributeId;
+  attribute_value_id: AttributeId;
 }
 
 // ─── Product / Variant ───────────────────────────────────────────────────────
@@ -57,11 +60,29 @@ export interface ProductVariant {
   stockPrice?: string;
   stock: number;
   image?: string;
+  image_group_id?: string;
   isDefault?: boolean;
   // New variant attribute system
   unit_id?: number;
   unit_quantity?: number;
   attribute_values?: VariantAttributeValue[];
+}
+
+export interface ProductImageGroup {
+  id: string;
+  product_id: number;
+  name: string;
+  group_key: string;
+  attribute_ids: AttributeId[];
+  is_default: boolean;
+  images: Array<{
+    id: string;
+    storage_path: string;
+    original_filename: string;
+    is_primary: boolean;
+    sort_order: number;
+    processing_status: string;
+  }>;
 }
 
 export interface Product {
@@ -78,6 +99,7 @@ export interface Product {
   status: "Published" | "Draft";
   image: string;
   images?: string[]; // all product gallery images
+  image_groups?: ProductImageGroup[];
   description?: string;
   variants?: ProductVariant[];
   // New attribute system
